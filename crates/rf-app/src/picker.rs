@@ -572,21 +572,74 @@ fn start_folders(pinned: Option<String>, active: Option<String>, last: Option<St
     out
 }
 
-/// Picks the first usable starting folder from `candidates`, falling back to `Location::Home`. Pure.
-fn resolve_start_folder(candidates: Vec<StartCandidate>, mut check: impl FnMut(&Path, std::time::Duration) -> Option<bool>) -> Location {
-    for c in candidates {
-        let p = PathBuf::from(&c.path);
-        let ok = if c.require_confirmed {
-            check(&p, std::time::Duration::from_millis(500)) == Some(true)
-        } else {
-            // (bounded: a folder on a place that has to wake up first, a WSL distribution, must not hold the dialog's window back)
-            check(&p, std::time::Duration::from_secs(2)) != Some(false)
-        };
-        if ok {
-            return Location::Path(p);
+/// Whether a timed-out start folder is a WSL distribution. WSL paths can take longer to answer while the distribution
+/// starts; an unrelated offline network share must not be treated as an existing folder.
+fn is_wsl_start_folder(path: &Path) -> bool {
+    let path = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    path.starts_with(r"\\wsl$\") || path.starts_with(r"\\wsl.localhost\")
+}
+
+/// Picks the first usable starting folder from candidates, falling back to Location::Home.
+/// Checks run together and each candidate gets a short place in the priority order, so one offline share cannot multiply
+/// the wait by the number of saved folders. A WSL candidate that does not answer is kept as a last resort.
+fn resolve_start_folder(
+    candidates: Vec<StartCandidate>,
+    check: impl Fn(&Path, std::time::Duration) -> Option<bool> + Send + Sync + 'static,
+) -> Location {
+    const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
+    const CANDIDATE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+    const TOTAL_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
+
+    let check = std::sync::Arc::new(check);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut results = vec![None; candidates.len()];
+    for (index, candidate) in candidates.iter().enumerate() {
+        let tx = tx.clone();
+        let check = check.clone();
+        let path = PathBuf::from(&candidate.path);
+        std::thread::spawn(move || {
+            let result = check(&path, CHECK_LIMIT);
+            let _ = tx.send((index, result));
+        });
+    }
+    drop(tx);
+
+    let deadline = std::time::Instant::now() + TOTAL_WAIT;
+    let mut wsl_fallback = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let candidate_deadline = (std::time::Instant::now() + CANDIDATE_WAIT).min(deadline);
+        while results[index].is_none() {
+            let remaining = candidate_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok((found, result)) if found < results.len() => results[found] = Some(result),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+
+        let path = PathBuf::from(&candidate.path);
+        match results[index] {
+            Some(Some(true)) => return Location::Path(path),
+            Some(Some(false)) => {}
+            Some(None) | None if !candidate.require_confirmed && is_wsl_start_folder(&path) => {
+                wsl_fallback.get_or_insert(path);
+            }
+            Some(None) | None => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
         }
     }
-    Location::Home
+
+    // A later local folder may have answered while an earlier network share was still timing out.
+    // Prefer the first confirmed folder we have rather than returning to the dead share.
+    if let Some((index, _)) = results.iter().enumerate().find(|(_, result)| **result == Some(Some(true))) {
+        return Location::Path(PathBuf::from(&candidates[index].path));
+    }
+    wsl_fallback.map(Location::Path).unwrap_or(Location::Home)
 }
 
 fn start_folder_candidates(req: &Request, cx: &App) -> Vec<StartCandidate> {
@@ -1776,8 +1829,8 @@ mod start_folder_tests {
         assert_eq!(paths(start_folders(None, active(), last(), &req(Some(r"C:\Old"), None))), [r"F:\ActiveTab", r"C:\Old"]);
     }
 
-    /// Issue 5544: an inaccessible or timed-out active folder falls back cleanly instead of sticking on a dead path,
-    /// while non-auto-jump entries keep the WSL timeout tolerance (`!= Some(false)`).
+    /// Issue 5544: an inaccessible or timed-out active folder falls back cleanly instead of sticking on a dead path.
+    /// A timed-out WSL path remains a last resort; an offline share does not.
     #[test]
     fn resolve_start_folder_falls_back_on_missing_or_timed_out_active_folder() {
         let cands = start_folders(None, Some(r"\\offline\share".into()), Some(r"D:\Last".into()), &req(Some(r"C:\Default"), Some(false)));
@@ -1795,12 +1848,33 @@ mod start_folder_tests {
         let ok_cands = start_folders(None, Some(r"F:\Active".into()), Some(r"D:\Last".into()), &req(None, Some(false)));
         let chosen = resolve_start_folder(ok_cands, |_, _| Some(true));
         assert_eq!(chosen, Location::Path(PathBuf::from(r"F:\Active")));
-        // Non-auto-jump WSL folder timing out (None) is still allowed through
+        // A timed-out WSL folder is still a usable last resort.
         let wsl = start_folders(None, None, None, &req(Some(r"\\wsl$\Ubuntu\home"), Some(true)));
         assert_eq!(resolve_start_folder(wsl, |_, _| None), Location::Path(PathBuf::from(r"\\wsl$\Ubuntu\home")));
+        // A timed-out ordinary network share is not mistaken for a folder.
+        let offline = start_folders(None, None, None, &req(Some(r"\\offline\share"), Some(true)));
+        assert_eq!(resolve_start_folder(offline, |_, _| None), Location::Home);
         // All candidates invalid -> falls back to Home
         let bad = start_folders(None, Some(r"Z:\Gone".into()), Some(r"Y:\Gone".into()), &req(None, Some(false)));
         assert_eq!(resolve_start_folder(bad, |_, _| Some(false)), Location::Home);
+    }
+
+
+    #[test]
+    fn a_slow_share_does_not_delay_a_later_local_start_folder() {
+        use std::time::{Duration, Instant};
+        let cands = start_folders(Some(r"\\offline\share".into()), None, Some(r"D:\Last".into()), &req(None, Some(false)));
+        let start = Instant::now();
+        let chosen = resolve_start_folder(cands, |p, limit| {
+            if p == Path::new(r"\\offline\share") {
+                std::thread::sleep(limit);
+                None
+            } else {
+                Some(true)
+            }
+        });
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"D:\Last")));
+        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
     }
 
     #[test]

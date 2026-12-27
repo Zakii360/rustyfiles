@@ -901,6 +901,63 @@ pub(crate) fn temp_root() -> PathBuf {
     std::env::temp_dir().join("rustyfiles-arsiv")
 }
 
+/// Side-by-side staging roots used when archive items are copied to the clipboard. On Windows, staging beside the
+/// archive keeps the temporary extraction on the archive's volume instead of silently consuming space on C:.
+static SIDE_TEMP_ROOTS: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+
+fn temp_root_for_archive(archive: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = archive.to_string_lossy();
+        let bytes = text.as_bytes();
+        let local_drive = bytes.get(1) == Some(&b':')
+            && bytes.get(2).is_some_and(|c| *c == b'\\' || *c == b'/');
+        if local_drive {
+            if let Some(parent) = archive.parent() {
+                // Prefer the volume root so temporary data does not appear beside the user's archive or in its project folder.
+                let mut directories: Vec<PathBuf> = parent.ancestors().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).collect();
+                directories.reverse();
+                for directory in directories {
+                    let root = directory.join(".rustyfiles-arsiv");
+                    let usable = match std::fs::create_dir(&root) {
+                        Ok(()) => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                        }
+                        Err(_) => false,
+                    };
+                    if !usable {
+                        continue;
+                    }
+
+                    use std::os::windows::ffi::OsStrExt;
+                    use windows::Win32::Storage::FileSystem::{
+                        GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, INVALID_FILE_ATTRIBUTES,
+                    };
+                    use windows::core::PCWSTR;
+                    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                    // These are short-lived working files, not user content; hide the folder so it does not appear in Explorer.
+                    unsafe {
+                        let attributes = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+                        if attributes != INVALID_FILE_ATTRIBUTES {
+                            let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), attributes | FILE_ATTRIBUTE_HIDDEN);
+                        }
+                    }
+
+                    if let Ok(mut roots) = SIDE_TEMP_ROOTS.lock() {
+                        roots.get_or_insert_with(Default::default).insert(root.clone());
+                    }
+                    clean_temp_in(&root, TEMP_MAX_BYTES);
+                    return root;
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = archive;
+    temp_root()
+}
+
 /// The copies the last drag out of an archive was made of, each with the member it was extracted from. A drop only sees the
 /// copies in TEMP; let go in the archive's folder they came from they were added to it again as "x (2)".
 static DRAGGED: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
@@ -943,7 +1000,17 @@ pub type AskPassword<'a> = &'a dyn Fn(&Path, bool, &dyn Fn() -> bool) -> Asked;
 /// WHY (issue 6365): with passwords not remembered the one typed to look into the archive is gone once its list is read, and opening
 /// or copying anything out of it ended with "This archive is password protected".
 pub fn extract_items_asking(paths: &[PathBuf], ask: AskPassword, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
-    extract_items_with(paths, None, Some(ask), cancelled, progress)
+    extract_items_with(paths, None, Some(ask), false, cancelled, progress)
+}
+
+/// Clipboard copies are staged on the archive's own volume, avoiding a second free-space requirement on the system TEMP drive.
+fn extract_items_asking_near_archive(
+    paths: &[PathBuf],
+    ask: AskPassword,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(rf_archive::Progress),
+) -> anyhow::Result<Vec<PathBuf>> {
+    extract_items_with(paths, None, Some(ask), true, cancelled, progress)
 }
 
 /// The question of [`extract_items_asking`] for a worker thread: shown in a main window, waited for on the worker.
@@ -987,13 +1054,14 @@ const AUTO_COPY_MAX: u64 = PREVIEW_EXTRACT_RESTED_MAX + (64 << 20);
 
 /// [`extract_items`] with a limit on the bytes written (see `rf_archive::Options::max_bytes`).
 pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
-    extract_items_with(paths, max_bytes, None, cancelled, progress)
+    extract_items_with(paths, max_bytes, None, false, cancelled, progress)
 }
 
 fn extract_items_with(
     paths: &[PathBuf],
     max_bytes: Option<u64>,
     ask: Option<AskPassword>,
+    near_archive: bool,
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(rf_archive::Progress),
 ) -> anyhow::Result<Vec<PathBuf>> {
@@ -1035,7 +1103,8 @@ fn extract_items_with(
         let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
+        let root = if near_archive { temp_root_for_archive(&archive) } else { temp_root() };
+        let dir = root.join(format!("{stem}-{stamp:x}{n}"));
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
         opts.only_case_sensitive = true;
@@ -1096,6 +1165,10 @@ pub fn clean_temp() {
         return;
     }
     clean_temp_in(&temp_root(), TEMP_MAX_BYTES);
+    let side_roots = SIDE_TEMP_ROOTS.lock().ok().as_ref().and_then(|roots| roots.clone()).unwrap_or_default();
+    for root in side_roots {
+        clean_temp_in(&root, TEMP_MAX_BYTES);
+    }
 }
 
 /// A file beside the temp copies of a cut that waits for its paste (`shell_view::delete_once_moved`). The size limit leaves such a
@@ -1112,13 +1185,27 @@ const ON_CLIPBOARD: &str = ".rustyfiles-on-clipboard";
 /// Marks the temp folders of `copies`, just put on the clipboard (see [`ON_CLIPBOARD`]).
 pub(crate) fn mark_on_clipboard(copies: &[PathBuf]) {
     let sequence = rf_win::clipboard::sequence().to_string();
-    let root = temp_root();
-    let folders: std::collections::HashSet<_> = copies.iter().filter_map(|p| p.strip_prefix(&root).ok()?.components().next()).collect();
-    for folder in folders {
-        // (a new file only: a member copied out of the archive can have this name)
-        let marked = std::fs::File::create_new(root.join(folder).join(ON_CLIPBOARD)).and_then(|mut f| f.write_all(sequence.as_bytes()));
-        if let Err(e) = marked {
-            log::warn!("clipboard: the copies could not be marked: {e}");
+    let mut roots = vec![temp_root()];
+    if let Ok(registered) = SIDE_TEMP_ROOTS.lock() {
+        if let Some(registered) = registered.as_ref() {
+            roots.extend(registered.iter().cloned());
+        }
+    }
+    for root in roots {
+        let folders: std::collections::HashSet<PathBuf> = copies
+            .iter()
+            .filter_map(|p| {
+                let relative = p.strip_prefix(&root).ok()?;
+                let first = relative.components().next()?;
+                Some(root.join(first.as_os_str()))
+            })
+            .collect();
+        for folder in folders {
+            // (a new file only: a member copied out of the archive can have this name)
+            let marked = std::fs::File::create_new(folder.join(ON_CLIPBOARD)).and_then(|mut f| f.write_all(sequence.as_bytes()));
+            if let Err(e) = marked {
+                log::warn!("clipboard: the copies could not be marked: {e}");
+            }
         }
     }
 }
@@ -1313,7 +1400,7 @@ pub fn copy_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
             seq.set(rf_win::clipboard::sequence());
             answer
         };
-        let real = match extract_items_asking(&paths, &ask, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+        let real = match extract_items_asking_near_archive(&paths, &ask, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),

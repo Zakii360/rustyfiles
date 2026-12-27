@@ -546,6 +546,16 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     let icon_sz = SIZE { cx: icon_px as i32, cy: icon_px as i32 };
     let get_icon = || unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) };
     let get_thumb = || unsafe { factory.GetImage(thumb_sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) };
+
+    // Sync providers can return a cached thumbnail shared by files of one type. Force extraction for each shell item.
+    if !folder
+        && matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        && crate::syncroots::thumbnail_provider(path).is_some()
+        && let Some(b) = fresh_sync_root_thumbnail(&factory, thumb_px)
+    {
+        return Ok(b);
+    }
+
     let (hbmp, icon) = match kind {
         Kind::Icon => (get_icon()?, true),
         Kind::Thumbnail => match get_thumb() {
@@ -593,6 +603,24 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         return r;
     }
     r
+}
+
+/// A synced file's thumbnail extracted by its registered provider, ignoring Windows' shared thumbnail cache.
+fn fresh_sync_root_thumbnail(factory: &IShellItemImageFactory, size: u32) -> Option<Bgra> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{IShellItem, IThumbnailCache, LocalThumbnailCache, WTS_FORCEEXTRACTION};
+    use windows::core::Interface;
+
+    let item: IShellItem = factory.cast().ok()?;
+    let mut shared = None;
+    // SAFETY: COM is initialized on this worker thread; shared stays alive until its bitmap has been read.
+    unsafe {
+        let cache: IThumbnailCache = CoCreateInstance(&LocalThumbnailCache, None, CLSCTX_INPROC_SERVER).ok()?;
+        cache.GetThumbnail(&item, size, WTS_FORCEEXTRACTION, Some(&mut shared), None, None).ok()?;
+    }
+    let shared = shared?;
+    // SAFETY: the bitmap belongs to shared, which remains alive through the read; it must not be deleted here.
+    hbitmap_to_bgra(unsafe { shared.GetSharedBitmap() }.ok()?, false).ok()
 }
 
 /// A folder's preview made anew, not taken from the copy Windows keeps. The new one takes that copy's place, so the next request (and
@@ -672,12 +700,15 @@ fn cloud_picture(path: &Path, size: u32) -> Option<Bgra> {
         }
         r
     };
-    if let Some(b) = from_cache() {
-        log::debug!("cloud picture: {} from Windows' cache after {:?}", path.display(), started.elapsed());
-        return Some(b);
+    let clsid = crate::syncroots::thumbnail_provider(path);
+    if clsid.is_none() {
+        if let Some(b) = from_cache() {
+            log::debug!("cloud picture: {} from Windows' cache after {:?}", path.display(), started.elapsed());
+            return Some(b);
+        }
     }
-    log::debug!("cloud picture: {} not in Windows' cache", path.display());
-    let Some(clsid) = crate::syncroots::thumbnail_provider(path) else {
+    log::debug!("cloud picture: {} not accepted from the shared cache", path.display());
+    let Some(clsid) = clsid else {
         log::debug!("cloud picture: no thumbnail provider for {}, its icon stays", path.display());
         return None;
     };
