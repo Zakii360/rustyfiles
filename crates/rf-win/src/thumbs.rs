@@ -732,8 +732,8 @@ fn cloud_picture(path: &Path, size: u32) -> Option<Bgra> {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-        if let Some(b) = from_cache() {
-            log::debug!("cloud picture: {} from Windows' cache, as the provider put it there, after {:?}", path.display(), started.elapsed());
+        if let Some(b) = fresh_sync_root_thumbnail(&factory, size) {
+            log::debug!("cloud picture: {} from its provider after {:?}", path.display(), started.elapsed());
             return Some(b);
         }
         answer = provider();
