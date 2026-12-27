@@ -586,8 +586,10 @@ fn resolve_start_folder(
     candidates: Vec<StartCandidate>,
     check: impl Fn(&Path, std::time::Duration) -> Option<bool> + Send + Sync + 'static,
 ) -> Location {
-    const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
+    const CHECK_CONFIRMED: std::time::Duration = std::time::Duration::from_millis(500);
+    const CHECK_OTHER: std::time::Duration = std::time::Duration::from_secs(2);
     const CANDIDATE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+    const CONFIRMED_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
     const TOTAL_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
 
     let check = std::sync::Arc::new(check);
@@ -597,8 +599,9 @@ fn resolve_start_folder(
         let tx = tx.clone();
         let check = check.clone();
         let path = PathBuf::from(&candidate.path);
+        let check_limit = if candidate.require_confirmed { CHECK_CONFIRMED } else { CHECK_OTHER };
         std::thread::spawn(move || {
-            let result = check(&path, CHECK_LIMIT);
+            let result = check(&path, check_limit);
             let _ = tx.send((index, result));
         });
     }
@@ -607,7 +610,8 @@ fn resolve_start_folder(
     let deadline = std::time::Instant::now() + TOTAL_WAIT;
     let mut wsl_fallback = None;
     for (index, candidate) in candidates.iter().enumerate() {
-        let candidate_deadline = (std::time::Instant::now() + CANDIDATE_WAIT).min(deadline);
+        let candidate_wait = if candidate.require_confirmed { CONFIRMED_WAIT } else { CANDIDATE_WAIT };
+        let candidate_deadline = (std::time::Instant::now() + candidate_wait).min(deadline);
         while results[index].is_none() {
             let remaining = candidate_deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
@@ -1859,6 +1863,19 @@ mod start_folder_tests {
         assert_eq!(resolve_start_folder(bad, |_, _| Some(false)), Location::Home);
     }
 
+
+    #[test]
+    fn a_slow_confirmed_start_folder_keeps_priority() {
+        use std::time::Duration;
+        let cands = start_folders(None, Some(r"D:\Active".into()), Some(r"D:\Last".into()), &req(None, Some(false)));
+        let chosen = resolve_start_folder(cands, |path, _| {
+            if path == Path::new(r"D:\Active") {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Some(true)
+        });
+        assert_eq!(chosen, Location::Path(PathBuf::from(r"D:\Active")));
+    }
 
     #[test]
     fn a_slow_share_does_not_delay_a_later_local_start_folder() {
