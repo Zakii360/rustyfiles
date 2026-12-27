@@ -947,7 +947,6 @@ fn temp_root_for_archive(archive: &Path) -> PathBuf {
                     if let Ok(mut roots) = SIDE_TEMP_ROOTS.lock() {
                         roots.get_or_insert_with(Default::default).insert(root.clone());
                     }
-                    clean_temp_in(&root, TEMP_MAX_BYTES);
                     return root;
                 }
             }
@@ -1099,11 +1098,16 @@ fn extract_items_with(
         inners.push(inner);
     }
     static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut prepared_roots = std::collections::HashSet::new();
     for ((archive, _), (idx, inners)) in groups {
         let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = if near_archive { temp_root_for_archive(&archive) } else { temp_root() };
+        if near_archive && prepared_roots.insert(root.clone()) {
+            // Clean once per volume before extracting any members, never between archive groups in this copy operation.
+            clean_temp_in(&root, TEMP_MAX_BYTES);
+        }
         let dir = root.join(format!("{stem}-{stamp:x}{n}"));
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
