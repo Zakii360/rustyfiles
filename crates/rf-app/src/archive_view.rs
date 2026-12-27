@@ -1165,7 +1165,10 @@ pub fn clean_temp() {
         return;
     }
     clean_temp_in(&temp_root(), TEMP_MAX_BYTES);
-    let side_roots = SIDE_TEMP_ROOTS.lock().ok().as_ref().and_then(|roots| roots.clone()).unwrap_or_default();
+    let side_roots = SIDE_TEMP_ROOTS
+        .lock()
+        .map(|roots| roots.as_ref().map(|roots| roots.iter().cloned().collect::<Vec<PathBuf>>()).unwrap_or_default())
+        .unwrap_or_default();
     for root in side_roots {
         clean_temp_in(&root, TEMP_MAX_BYTES);
     }
